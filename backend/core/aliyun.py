@@ -131,31 +131,50 @@ class AliyunClient:
             return 0.0
 
     async def get_instances(self) -> list:
-        params = _build_params(
-            "DescribeInstances", self.key_id, self.key_secret,
-            "2014-05-26", {
-                "RegionId": self.region_id,
-                "PageSize": "100",
-            }
-        )
-        data = await _post(self.ecs_host, params)
-        instances = data.get("Instances", {}).get("Instance", [])
         result = []
-        for inst in instances:
-            ip_list = inst.get("PublicIpAddress", {}).get("IpAddress", [])
-            eip = inst.get("EipAddress", {}).get("IpAddress", "")
-            public_ip = eip or (ip_list[0] if ip_list else "")
-            bandwidth = inst.get("InternetMaxBandwidthOut", 0)
-            result.append({
-                "instance_id": inst.get("InstanceId"),
-                "instance_name": inst.get("InstanceName"),
-                "status": inst.get("Status"),
-                "public_ip": public_ip,
-                "instance_type": inst.get("InstanceType"),
-                "region_id": inst.get("RegionId"),
-                "is_spot": inst.get("SpotStrategy", "NoSpot") != "NoSpot",
-                "bandwidth_mbps": int(bandwidth) if bandwidth else 0,
-            })
+        page_number = 1
+        page_size = 100
+
+        while True:
+            params = _build_params(
+                "DescribeInstances", self.key_id, self.key_secret,
+                "2014-05-26", {
+                    "RegionId": self.region_id,
+                    "PageNumber": str(page_number),
+                    "PageSize": str(page_size),
+                }
+            )
+            data = await _post(self.ecs_host, params)
+            instances_container = data.get("Instances")
+            raw_total_count = data.get("TotalCount")
+            if not isinstance(instances_container, dict) or raw_total_count is None:
+                raise Exception("DescribeInstances returned an incomplete response")
+            instances = instances_container.get("Instance")
+            if not isinstance(instances, list):
+                raise Exception("DescribeInstances returned an invalid instance list")
+            total_count = int(raw_total_count or 0)
+            for inst in instances:
+                ip_list = inst.get("PublicIpAddress", {}).get("IpAddress", [])
+                eip = inst.get("EipAddress", {}).get("IpAddress", "")
+                public_ip = eip or (ip_list[0] if ip_list else "")
+                bandwidth = inst.get("InternetMaxBandwidthOut", 0)
+                result.append({
+                    "instance_id": inst.get("InstanceId"),
+                    "instance_name": inst.get("InstanceName"),
+                    "status": inst.get("Status"),
+                    "public_ip": public_ip,
+                    "instance_type": inst.get("InstanceType"),
+                    "region_id": inst.get("RegionId"),
+                    "is_spot": inst.get("SpotStrategy", "NoSpot") != "NoSpot",
+                    "bandwidth_mbps": int(bandwidth) if bandwidth else 0,
+                })
+
+            if len(result) >= total_count:
+                break
+            if len(instances) < page_size:
+                raise Exception("DescribeInstances pagination ended before TotalCount")
+            page_number += 1
+
         return result
 
     async def get_instance(self, instance_id: str) -> Optional[dict]:

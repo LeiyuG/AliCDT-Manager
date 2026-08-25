@@ -5,7 +5,7 @@ from html import escape
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from apscheduler.triggers.cron import CronTrigger
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from models.database import AsyncSessionLocal, Account, Instance, Log, Settings
 from core.aliyun import AliyunClient
 from core.cloudflare import CloudflareDNSClient
@@ -23,6 +23,7 @@ DEFAULT_ROTATION_TIMEOUT_SECONDS = 600
 DEFAULT_ROTATION_TRAFFIC_PROTECT_GB = 188.0
 
 rotation_lock = asyncio.Lock()
+instance_sync_lock = asyncio.Lock()
 
 
 def parse_keep_alive_interval(value) -> int:
@@ -1071,36 +1072,266 @@ async def scheduled_power():
             )
 
 
-async def sync_instances():
-    async with AsyncSessionLocal() as db:
-        result = await db.execute(select(Account).where(Account.enabled == True))
-        accounts = result.scalars().all()
+def _parse_instance_id_list(raw_value) -> list[str]:
+    try:
+        parsed = json.loads(raw_value or "[]")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [
+        str(instance_id).strip()
+        for instance_id in parsed
+        if str(instance_id).strip()
+    ]
 
-    for account in accounts:
-        try:
-            client = AliyunClient(
-                account.access_key_id, account.access_key_secret,
-                account.region_id, account.site_type,
+
+async def _set_setting_in_session(db, settings: dict[str, Settings], key: str, value) -> None:
+    serialized = str(value)
+    row = settings.get(key)
+    if row:
+        row.value = serialized
+    else:
+        row = Settings(key=key, value=serialized)
+        db.add(row)
+        settings[key] = row
+
+
+async def _remove_stale_instance_references(
+    db,
+    account: Account,
+    stale_instance_ids: set[str],
+) -> None:
+    if not stale_instance_ids:
+        return
+
+    setting_keys = {
+        "instance_sort_order",
+        "rotation_enabled",
+        "rotation_instance_ids",
+        "rotation_instance_a",
+        "rotation_instance_b",
+        "rotation_active_instance_id",
+        "rotation_pending_target_id",
+        "rotation_pending_source_ids",
+        "rotation_pending_record_name",
+        "rotation_pending_ip",
+        "rotation_overlap_until",
+        "rotation_pending_warning_sent",
+    }
+    result = await db.execute(select(Settings).where(Settings.key.in_(setting_keys)))
+    settings = {row.key: row for row in result.scalars().all()}
+
+    sort_order = _parse_instance_id_list(
+        settings.get("instance_sort_order").value
+        if settings.get("instance_sort_order")
+        else "[]"
+    )
+    cleaned_sort_order = [
+        instance_id for instance_id in sort_order
+        if instance_id not in stale_instance_ids
+    ]
+    if cleaned_sort_order != sort_order:
+        await _set_setting_in_session(
+            db,
+            settings,
+            "instance_sort_order",
+            json.dumps(cleaned_sort_order, ensure_ascii=False),
+        )
+
+    rotation_ids = _parse_instance_id_list(
+        settings.get("rotation_instance_ids").value
+        if settings.get("rotation_instance_ids")
+        else "[]"
+    )
+    if not rotation_ids:
+        rotation_ids = [
+            instance_id
+            for instance_id in (
+                settings.get("rotation_instance_a").value
+                if settings.get("rotation_instance_a")
+                else "",
+                settings.get("rotation_instance_b").value
+                if settings.get("rotation_instance_b")
+                else "",
             )
-            instances = await client.get_instances()
-            async with AsyncSessionLocal() as db:
-                for inst in instances:
-                    result = await db.execute(
-                        select(Instance).where(Instance.instance_id == inst["instance_id"])
+            if instance_id
+        ]
+
+    active_id = (
+        settings.get("rotation_active_instance_id").value
+        if settings.get("rotation_active_instance_id")
+        else ""
+    )
+    rotation_affected = bool(
+        stale_instance_ids.intersection(rotation_ids)
+        or active_id in stale_instance_ids
+    )
+    rotation_disabled_by_cleanup = False
+    cleaned_rotation_ids = [
+        instance_id for instance_id in rotation_ids
+        if instance_id not in stale_instance_ids
+    ]
+    if rotation_affected:
+        remaining_result = await db.execute(
+            select(Instance.instance_id, Instance.status)
+            .where(Instance.instance_id.in_(cleaned_rotation_ids))
+        )
+        remaining_status = dict(remaining_result.all())
+        cleaned_rotation_ids = [
+            instance_id for instance_id in cleaned_rotation_ids
+            if instance_id in remaining_status
+        ]
+
+        if active_id not in cleaned_rotation_ids:
+            active_id = next(
+                (
+                    instance_id for instance_id in cleaned_rotation_ids
+                    if remaining_status.get(instance_id) == "Running"
+                ),
+                cleaned_rotation_ids[0] if cleaned_rotation_ids else "",
+            )
+
+        await _set_setting_in_session(
+            db,
+            settings,
+            "rotation_instance_ids",
+            json.dumps(cleaned_rotation_ids, ensure_ascii=False),
+        )
+        await _set_setting_in_session(
+            db, settings, "rotation_instance_a", cleaned_rotation_ids[0] if cleaned_rotation_ids else ""
+        )
+        await _set_setting_in_session(
+            db, settings, "rotation_instance_b", cleaned_rotation_ids[1] if len(cleaned_rotation_ids) > 1 else ""
+        )
+        await _set_setting_in_session(db, settings, "rotation_active_instance_id", active_id)
+        if len(cleaned_rotation_ids) < 2:
+            await _set_setting_in_session(db, settings, "rotation_enabled", "0")
+            rotation_disabled_by_cleanup = True
+            db.add(Log(
+                level="warning",
+                category="rotation",
+                message="轮换实例已被云端删除，可用实例不足两台，已自动关闭每日轮换",
+            ))
+
+    pending_target = (
+        settings.get("rotation_pending_target_id").value
+        if settings.get("rotation_pending_target_id")
+        else ""
+    )
+    pending_sources = _parse_instance_id_list(
+        settings.get("rotation_pending_source_ids").value
+        if settings.get("rotation_pending_source_ids")
+        else "[]"
+    )
+    if pending_target in stale_instance_ids or rotation_disabled_by_cleanup:
+        for key, value in {
+            "rotation_pending_target_id": "",
+            "rotation_pending_source_ids": "[]",
+            "rotation_pending_record_name": "",
+            "rotation_pending_ip": "",
+            "rotation_overlap_until": "",
+            "rotation_pending_warning_sent": "0",
+        }.items():
+            await _set_setting_in_session(db, settings, key, value)
+    elif stale_instance_ids.intersection(pending_sources):
+        cleaned_pending_sources = [
+            instance_id for instance_id in pending_sources
+            if instance_id not in stale_instance_ids
+        ]
+        await _set_setting_in_session(
+            db,
+            settings,
+            "rotation_pending_source_ids",
+            json.dumps(cleaned_pending_sources, ensure_ascii=False),
+        )
+
+    if account.instance_id in stale_instance_ids:
+        account.instance_id = None
+        account.keep_alive = False
+        account.manual_stopped = False
+
+
+async def sync_instances():
+    async with instance_sync_lock:
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(select(Account).where(Account.enabled == True))
+            account_ids = result.scalars().all()
+            account_ids = [account.id for account in account_ids]
+
+        for account_id in account_ids:
+            try:
+                async with AsyncSessionLocal() as db:
+                    result = await db.execute(select(Account).where(Account.id == account_id))
+                    account = result.scalar_one_or_none()
+                    if not account or not account.enabled:
+                        continue
+                    client = AliyunClient(
+                        account.access_key_id, account.access_key_secret,
+                        account.region_id, account.site_type,
                     )
-                    existing = result.scalar_one_or_none()
-                    if existing:
-                        existing.status = inst["status"]
-                        existing.public_ip = inst["public_ip"]
-                        existing.is_spot = inst["is_spot"]
-                        existing.bandwidth_mbps = inst["bandwidth_mbps"]
-                        existing.last_synced = datetime.utcnow()
-                    else:
-                        new_inst = Instance(account_id=account.id, **inst)
-                        db.add(new_inst)
-                await db.commit()
-        except Exception:
-            pass
+
+                # Only reconcile deletions after every page has been fetched successfully.
+                instances = await client.get_instances()
+                remote_instance_ids = {
+                    inst["instance_id"] for inst in instances if inst.get("instance_id")
+                }
+
+                async with AsyncSessionLocal() as db:
+                    result = await db.execute(select(Account).where(Account.id == account_id))
+                    account = result.scalar_one_or_none()
+                    if not account or not account.enabled:
+                        continue
+
+                    result = await db.execute(
+                        select(Instance).where(Instance.account_id == account.id)
+                    )
+                    local_instances = result.scalars().all()
+                    local_by_id = {
+                        instance.instance_id: instance for instance in local_instances
+                    }
+
+                    for inst in instances:
+                        instance_id = inst.get("instance_id")
+                        if not instance_id:
+                            continue
+                        existing = local_by_id.get(instance_id)
+                        if existing:
+                            existing.instance_name = inst["instance_name"]
+                            existing.region_id = inst["region_id"]
+                            existing.status = inst["status"]
+                            existing.public_ip = inst["public_ip"]
+                            existing.instance_type = inst["instance_type"]
+                            existing.is_spot = inst["is_spot"]
+                            existing.bandwidth_mbps = inst["bandwidth_mbps"]
+                            existing.last_synced = datetime.utcnow()
+                        else:
+                            db.add(Instance(account_id=account.id, **inst))
+
+                    stale_instance_ids = set(local_by_id).difference(remote_instance_ids)
+                    if stale_instance_ids:
+                        await _remove_stale_instance_references(
+                            db, account, stale_instance_ids
+                        )
+                        await db.execute(
+                            delete(Instance).where(
+                                Instance.account_id == account.id,
+                                Instance.instance_id.in_(stale_instance_ids),
+                            )
+                        )
+                        db.add(Log(
+                            level="info",
+                            category="sync",
+                            message=f"[{account.name}] 已清理 {len(stale_instance_ids)} 台云端不存在的实例",
+                        ))
+
+                    await db.commit()
+            except Exception as exc:
+                await add_log(
+                    "error",
+                    "sync",
+                    f"账户 {account_id} 同步实例失败，已保留本地数据: {exc}",
+                )
 
 
 async def monthly_reset():
