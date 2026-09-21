@@ -5,7 +5,7 @@ from html import escape
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from apscheduler.triggers.cron import CronTrigger
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select, text, update
 from models.database import AsyncSessionLocal, Account, Instance, Log, Settings
 from core.aliyun import AliyunClient
 from core.cloudflare import CloudflareDNSClient
@@ -744,21 +744,28 @@ async def rotation_check(force_reason: str | None = None) -> bool:
     return False
 
 
-async def send_tg_notify(message: str):
+async def send_tg_notify(message: str) -> int | None:
     bot_token = await get_setting("tg_bot_token")
     chat_id = await get_setting("tg_chat_id")
     if not bot_token or not chat_id:
-        return
+        return None
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            await client.post(
+            response = await client.post(
                 f"https://api.telegram.org/bot{bot_token}/sendMessage",
                 json={"chat_id": chat_id, "text": message, "parse_mode": "HTML"},
             )
+            response.raise_for_status()
+            payload = response.json()
+            if not payload.get("ok"):
+                raise RuntimeError(payload.get("description") or "Telegram API 返回失败")
+            message_id = payload.get("result", {}).get("message_id")
+            return int(message_id) if message_id is not None else None
     except Exception as e:
         async with AsyncSessionLocal() as db:
             db.add(Log(level="warning", category="notify", message=f"TG通知发送失败: {e}"))
             await db.commit()
+        return None
 
 
 async def traffic_check():
@@ -1386,7 +1393,7 @@ async def monthly_reset():
         await add_important_log("system", f"每月重置，已恢复并启动: {', '.join(restarted)}")
 
 
-async def _do_daily_report():
+async def _do_daily_report() -> int | None:
     async with AsyncSessionLocal() as db:
         result = await db.execute(select(Account).where(Account.enabled == True))
         accounts = result.scalars().all()
@@ -1493,15 +1500,66 @@ async def _do_daily_report():
         lines.append("━━━━━━━━━━━━━━━━")
 
     lines.extend(empty_account_blocks)
-    await send_tg_notify("\n".join(lines))
-    await add_important_log("system", "每日流量汇报已发送")
+    message_id = await send_tg_notify("\n".join(lines))
+    if message_id is not None:
+        await add_important_log(
+            "system",
+            f"每日流量汇报已发送（Telegram message_id: {message_id}）",
+        )
+    return message_id
+
+
+async def claim_daily_report(report_date: str) -> bool:
+    """Atomically reserve one automatic daily report for a Beijing date."""
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(
+            text(
+                """
+                INSERT INTO settings (key, value)
+                VALUES ('tg_daily_report_last_date', :report_date)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                WHERE settings.value != excluded.value
+                RETURNING value
+                """
+            ),
+            {"report_date": report_date},
+        )
+        claimed = result.scalar_one_or_none() == report_date
+        await db.commit()
+        return claimed
+
+
+async def release_daily_report_claim(report_date: str) -> None:
+    """Allow a later retry when the reserved Telegram delivery failed."""
+    async with AsyncSessionLocal() as db:
+        await db.execute(
+            delete(Settings).where(
+                Settings.key == "tg_daily_report_last_date",
+                Settings.value == report_date,
+            )
+        )
+        await db.commit()
 
 
 async def daily_traffic_report():
     enabled = await get_setting("tg_daily_report", "0")
     if enabled != "1":
         return
-    await _do_daily_report()
+    report_date = datetime.now().strftime("%Y-%m-%d")
+    if not await claim_daily_report(report_date):
+        await add_important_log(
+            "system",
+            f"已拦截重复的每日流量汇报（{report_date}）",
+        )
+        return
+
+    try:
+        message_id = await _do_daily_report()
+    except Exception:
+        await release_daily_report_claim(report_date)
+        raise
+    if message_id is None:
+        await release_daily_report_claim(report_date)
 
 
 async def configure_keep_alive_job(interval_minutes=None):
